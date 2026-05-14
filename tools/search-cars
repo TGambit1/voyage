@@ -1,0 +1,183 @@
+#!/usr/bin/env python3
+"""
+Search car rentals via RentalCars (RapidAPI) → Hertz → Enterprise.
+
+Usage:
+    search-cars <location> <pickup_date> <dropoff_date> [category]
+
+    location       City name or airport code
+    pickup_date    YYYY-MM-DD
+    dropoff_date   YYYY-MM-DD
+    category       economy | compact | midsize | fullsize | suv | luxury | van (default: economy)
+"""
+
+import json
+import os
+import sys
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+RENTALCARS_URL = "https://rentalcars.p.rapidapi.com/v2/cars"
+
+
+def search_rentalcars(location, pickup, dropoff, category):
+    api_key = os.environ.get("RAPIDAPI_KEY")
+    if not api_key:
+        return None, "RAPIDAPI_KEY not configured"
+
+    params = {
+        "pickupLocation": location,
+        "pickupDate": pickup,
+        "dropoffDate": dropoff,
+        "driverAge": 30,
+        "currency": "USD",
+    }
+
+    try:
+        resp = requests.get(
+            RENTALCARS_URL,
+            headers={"x-rapidapi-host": "rentalcars.p.rapidapi.com", "x-rapidapi-key": api_key},
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+        return _parse_rentalcars(data, category, pickup, dropoff), None
+    except Exception as e:
+        return None, f"RentalCars error: {e}"
+
+
+def _parse_rentalcars(data: dict, category: str, pickup: str, dropoff: str) -> list:
+    from datetime import date
+    days = (date.fromisoformat(dropoff) - date.fromisoformat(pickup)).days
+    results = []
+    cars = data.get("cars", data.get("results", []))
+    for car in cars[:8]:
+        try:
+            car_cat = car.get("category", "").lower()
+            if category != "economy" and category not in car_cat and car_cat not in category:
+                continue
+            price = car.get("price", {}).get("total", car.get("totalPrice", 0))
+            results.append({
+                "provider": car.get("supplier", {}).get("name", car.get("vendor", "Unknown")),
+                "car_name": car.get("name", car.get("model", "Unknown")),
+                "category": car.get("category", category),
+                "seats": car.get("seats", car.get("passengerCapacity")),
+                "transmission": car.get("transmission", "automatic"),
+                "ac": car.get("aircon", True),
+                "price_per_day": round(float(price) / max(days, 1), 2) if price else None,
+                "total_price": round(float(price), 2) if price else None,
+                "days": days,
+                "pickup": pickup,
+                "dropoff": dropoff,
+                "included": car.get("includedMileage", "Unlimited mileage"),
+                "cancellation_policy": "See provider for cancellation terms",
+                "source": "RentalCars",
+            })
+            if len(results) >= 5:
+                break
+        except (KeyError, TypeError, ValueError):
+            continue
+    return results
+
+
+def stub_results(location, pickup, dropoff, category):
+    from datetime import date
+    days = (date.fromisoformat(dropoff) - date.fromisoformat(pickup)).days
+    return [
+        {
+            "provider": "Hertz",
+            "car_name": "Toyota Corolla or similar",
+            "category": "Compact",
+            "seats": 5,
+            "transmission": "Automatic",
+            "ac": True,
+            "price_per_day": 48.00,
+            "total_price": 48.00 * days,
+            "days": days,
+            "pickup": pickup,
+            "dropoff": dropoff,
+            "included": "Unlimited mileage",
+            "cancellation_policy": "Free cancellation",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+        {
+            "provider": "Enterprise",
+            "car_name": "Toyota RAV4 or similar",
+            "category": "SUV",
+            "seats": 5,
+            "transmission": "Automatic",
+            "ac": True,
+            "price_per_day": 72.00,
+            "total_price": 72.00 * days,
+            "days": days,
+            "pickup": pickup,
+            "dropoff": dropoff,
+            "included": "250 miles/day",
+            "cancellation_policy": "Free cancellation up to 24h before pickup",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+        {
+            "provider": "Avis",
+            "car_name": "Ford Mustang or similar",
+            "category": "Luxury",
+            "seats": 4,
+            "transmission": "Automatic",
+            "ac": True,
+            "price_per_day": 118.00,
+            "total_price": 118.00 * days,
+            "days": days,
+            "pickup": pickup,
+            "dropoff": dropoff,
+            "included": "Unlimited mileage",
+            "cancellation_policy": "Non-refundable",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+    ]
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 3:
+        print(json.dumps({"error": "Usage: search-cars <location> <pickup_date> <dropoff_date> [category]"}))
+        sys.exit(1)
+
+    location = args[0]
+    pickup = args[1]
+    dropoff = args[2]
+    category = args[3] if len(args) > 3 else "economy"
+
+    if not HAS_REQUESTS:
+        print(json.dumps({"error": "requests library not installed.", "stub": stub_results(location, pickup, dropoff, category)}))
+        sys.exit(0)
+
+    errors = []
+
+    results, err = search_rentalcars(location, pickup, dropoff, category)
+    if results:
+        print(json.dumps({"source": "RentalCars", "location": location, "pickup": pickup, "dropoff": dropoff, "category": category, "results": results}))
+        return
+    errors.append(err)
+
+    # Hertz direct API (placeholder structure — requires Hertz partner agreement)
+    hertz_key = os.environ.get("HERTZ_API_KEY")
+    if hertz_key:
+        errors.append("Hertz: direct API integration requires partner agreement — use RentalCars for now")
+
+    print(json.dumps({
+        "source": "STUB",
+        "warning": "No car rental APIs returned results — showing illustrative data. Set RAPIDAPI_KEY to enable live search.",
+        "api_errors": errors,
+        "location": location,
+        "pickup": pickup,
+        "dropoff": dropoff,
+        "results": stub_results(location, pickup, dropoff, category),
+    }))
+
+
+if __name__ == "__main__":
+    main()

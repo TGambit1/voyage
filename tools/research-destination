@@ -1,0 +1,247 @@
+#!/usr/bin/env python3
+"""
+Research a destination via Google Places → TripAdvisor (RapidAPI) → Yelp.
+
+Usage:
+    research-destination <destination> [interests...]
+
+    destination     City or region name
+    interests       Optional space-separated list: food, history, beaches, hiking, art, nightlife, etc.
+"""
+
+import json
+import os
+import sys
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+GOOGLE_PLACES_URL = "https://maps.googleapis.com/maps/api/place/textsearch/json"
+TRIPADVISOR_URL = "https://tripadvisor16.p.rapidapi.com/api/v1/restaurant/searchLocation"
+YELP_SEARCH_URL = "https://api.yelp.com/v3/businesses/search"
+
+
+def search_google_places(destination: str, interests: list) -> tuple[dict, str | None]:
+    api_key = os.environ.get("GOOGLE_PLACES_API_KEY")
+    if not api_key:
+        return {}, "GOOGLE_PLACES_API_KEY not configured"
+
+    results = {"attractions": [], "restaurants": [], "neighborhoods": []}
+
+    interest_queries = interests if interests else ["top attractions", "popular restaurants", "best neighborhood to stay"]
+
+    try:
+        for query_type in ["tourist attractions", "top restaurants", "local market"]:
+            query = f"{query_type} in {destination}"
+            resp = requests.get(
+                GOOGLE_PLACES_URL,
+                params={"query": query, "key": api_key, "language": "en"},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            places = resp.json().get("results", [])[:5]
+            for p in places:
+                item = {
+                    "name": p.get("name"),
+                    "address": p.get("formatted_address"),
+                    "rating": p.get("rating"),
+                    "review_count": p.get("user_ratings_total"),
+                    "types": p.get("types", [])[:3],
+                }
+                if "restaurant" in query_type or "food" in query_type:
+                    results["restaurants"].append(item)
+                else:
+                    results["attractions"].append(item)
+        return results, None
+    except Exception as e:
+        return {}, f"Google Places error: {e}"
+
+
+def search_tripadvisor(destination: str) -> tuple[list, str | None]:
+    api_key = os.environ.get("RAPIDAPI_KEY")
+    if not api_key:
+        return [], "RAPIDAPI_KEY not configured"
+
+    try:
+        resp = requests.get(
+            TRIPADVISOR_URL,
+            headers={"x-rapidapi-host": "tripadvisor16.p.rapidapi.com", "x-rapidapi-key": api_key},
+            params={"query": destination},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        data = resp.json().get("data", [])
+        results = []
+        for item in data[:5]:
+            results.append({
+                "name": item.get("name"),
+                "type": item.get("type"),
+                "rating": item.get("rating"),
+                "review_count": item.get("numReviews"),
+                "location": item.get("locationId"),
+                "source": "TripAdvisor",
+            })
+        return results, None
+    except Exception as e:
+        return [], f"TripAdvisor error: {e}"
+
+
+def search_yelp(destination: str, interests: list) -> tuple[list, str | None]:
+    api_key = os.environ.get("YELP_API_KEY")
+    if not api_key:
+        return [], "YELP_API_KEY not configured"
+
+    categories = _interests_to_yelp_categories(interests)
+
+    try:
+        resp = requests.get(
+            YELP_SEARCH_URL,
+            headers={"Authorization": f"Bearer {api_key}"},
+            params={
+                "location": destination,
+                "categories": categories,
+                "sort_by": "rating",
+                "limit": 8,
+            },
+            timeout=10,
+        )
+        resp.raise_for_status()
+        businesses = resp.json().get("businesses", [])
+        results = []
+        for b in businesses:
+            results.append({
+                "name": b.get("name"),
+                "categories": [c.get("title") for c in b.get("categories", [])],
+                "rating": b.get("rating"),
+                "review_count": b.get("review_count"),
+                "price_range": b.get("price"),
+                "address": ", ".join(b.get("location", {}).get("display_address", [])),
+                "source": "Yelp",
+            })
+        return results, None
+    except Exception as e:
+        return [], f"Yelp error: {e}"
+
+
+def _interests_to_yelp_categories(interests: list) -> str:
+    mapping = {
+        "food": "restaurants,food",
+        "history": "museums,landmarks,historical",
+        "beaches": "beaches",
+        "hiking": "hiking,parks",
+        "art": "arts,galleries,museums",
+        "nightlife": "nightlife,bars",
+        "shopping": "shopping",
+        "coffee": "coffee,cafes",
+        "wine": "wine_bars,wineries",
+    }
+    categories = []
+    for interest in interests:
+        cat = mapping.get(interest.lower())
+        if cat:
+            categories.append(cat)
+    return ",".join(categories) if categories else "restaurants,attractions"
+
+
+def stub_research(destination: str, interests: list) -> dict:
+    interest_str = ", ".join(interests) if interests else "general sightseeing"
+    return {
+        "destination": destination,
+        "source": "STUB — configure GOOGLE_PLACES_API_KEY, RAPIDAPI_KEY, or YELP_API_KEY for live data",
+        "highlights": [
+            f"Historic city center of {destination} — walkable and photogenic",
+            "Local food market — best visited in the morning",
+            "Viewpoint with panoramic views — especially good at sunset",
+            "Museums concentrated in the cultural district (book tickets in advance)",
+            f"Day trip options within 2 hours of {destination}",
+        ],
+        "neighborhoods": [
+            {
+                "name": "Old Town",
+                "why_stay": "Central, walkable, close to major sights",
+                "hotel_tier": "midrange to luxury",
+            },
+            {
+                "name": "Local Quarter",
+                "why_stay": "Authentic, quieter, better restaurants-to-tourist ratio",
+                "hotel_tier": "budget to midrange",
+            },
+        ],
+        "top_restaurants": [
+            {"name": "Restaurant recommendations require live API", "note": "Set YELP_API_KEY for real results"},
+        ],
+        "top_attractions": [
+            {"name": f"Main attraction of {destination}", "tip": "Go early morning to beat crowds"},
+            {"name": "Local neighborhood walk", "tip": "Free, best at golden hour"},
+            {"name": "Regional museum", "tip": "Allow 2–3 hours; closed Mondays typically"},
+        ],
+        "getting_around": f"Public transit is generally good in {destination}. A car is optional unless you're planning day trips to rural areas.",
+        "best_time_note": "Research current season conditions using a live API for accurate data.",
+        "visa_note": "Check visa requirements for your passport at your government's travel advisory site.",
+        "local_tips": [
+            "Tap water is drinkable (check locally — this is stub data)",
+            "Tipping customs vary by country — research before you go",
+            "Book major attractions online to skip queues",
+        ],
+        "interests_matched": interest_str,
+    }
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(json.dumps({"error": "Usage: research-destination <destination> [interests...]"}))
+        sys.exit(1)
+
+    destination = args[0]
+    interests = args[1:] if len(args) > 1 else []
+
+    if not HAS_REQUESTS:
+        print(json.dumps(stub_research(destination, interests)))
+        sys.exit(0)
+
+    combined = {"destination": destination, "interests": interests, "sources_used": []}
+    errors = []
+    has_real_data = False
+
+    # Google Places
+    places_data, places_err = search_google_places(destination, interests)
+    if places_data:
+        combined["google_places"] = places_data
+        combined["sources_used"].append("Google Places")
+        has_real_data = True
+    elif places_err:
+        errors.append(f"Google Places: {places_err}")
+
+    # TripAdvisor
+    ta_data, ta_err = search_tripadvisor(destination)
+    if ta_data:
+        combined["tripadvisor"] = ta_data
+        combined["sources_used"].append("TripAdvisor")
+        has_real_data = True
+    elif ta_err:
+        errors.append(f"TripAdvisor: {ta_err}")
+
+    # Yelp
+    yelp_data, yelp_err = search_yelp(destination, interests)
+    if yelp_data:
+        combined["yelp"] = yelp_data
+        combined["sources_used"].append("Yelp")
+        has_real_data = True
+    elif yelp_err:
+        errors.append(f"Yelp: {yelp_err}")
+
+    if not has_real_data:
+        stub = stub_research(destination, interests)
+        stub["api_errors"] = errors
+        print(json.dumps(stub, indent=2))
+    else:
+        combined["api_errors"] = errors
+        print(json.dumps(combined, indent=2))
+
+
+if __name__ == "__main__":
+    main()

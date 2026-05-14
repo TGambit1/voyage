@@ -1,0 +1,158 @@
+#!/usr/bin/env python3
+"""
+Check social media for connections in the destination city.
+Checks Twitter/X → LinkedIn (scoped to configured tokens).
+
+Usage:
+    check-social <destination_city>
+"""
+
+import json
+import os
+import sys
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+TWITTER_SEARCH_URL = "https://api.twitter.com/2/tweets/search/recent"
+TWITTER_USERS_URL = "https://api.twitter.com/2/users/me/following"
+
+
+def check_twitter(city: str) -> tuple[list, str | None]:
+    bearer = os.environ.get("TWITTER_BEARER_TOKEN")
+    if not bearer:
+        return [], "TWITTER_BEARER_TOKEN not configured"
+
+    headers = {"Authorization": f"Bearer {bearer}"}
+
+    try:
+        # Search recent tweets mentioning the city from accounts the user follows
+        # Note: Twitter API v2 free tier limits what's accessible.
+        # This searches public tweets containing the city name.
+        params = {
+            "query": f'"{city}" -is:retweet lang:en',
+            "max_results": 20,
+            "tweet.fields": "author_id,geo,entities",
+            "expansions": "author_id",
+            "user.fields": "name,username,location,description",
+        }
+        resp = requests.get(TWITTER_SEARCH_URL, headers=headers, params=params, timeout=10)
+        resp.raise_for_status()
+        data = resp.json()
+
+        connections = []
+        users = {u["id"]: u for u in data.get("includes", {}).get("users", [])}
+        seen = set()
+
+        for tweet in data.get("data", []):
+            author_id = tweet.get("author_id")
+            user = users.get(author_id, {})
+            location = (user.get("location") or "").lower()
+            username = user.get("username", "")
+
+            if username in seen:
+                continue
+
+            # Check if the user's listed location mentions the city
+            if city.lower() in location:
+                seen.add(username)
+                connections.append({
+                    "name": user.get("name"),
+                    "username": f"@{username}",
+                    "platform": "Twitter/X",
+                    "listed_location": user.get("location"),
+                    "bio": (user.get("description") or "")[:100],
+                    "relationship": "public_account",
+                    "note": "Located in or near destination based on profile location",
+                })
+
+        return connections, None
+
+    except requests.HTTPError as e:
+        return [], f"Twitter API error: {e.response.status_code}"
+    except Exception as e:
+        return [], f"Twitter error: {e}"
+
+
+def check_linkedin(city: str) -> tuple[list, str | None]:
+    token = os.environ.get("LINKEDIN_ACCESS_TOKEN")
+    if not token:
+        return [], "LINKEDIN_ACCESS_TOKEN not configured"
+
+    # LinkedIn's API for people search requires Partner Program access.
+    # The People API (/v2/people) is restricted. We return a helpful message.
+    return [], (
+        "LinkedIn People Search requires LinkedIn Partner Program access. "
+        "Consider using LinkedIn manually: search your connections by location at linkedin.com/search/results/people/"
+        f"?geoUrn={city}"
+    )
+
+
+def check_instagram(city: str) -> tuple[list, str | None]:
+    token = os.environ.get("INSTAGRAM_ACCESS_TOKEN")
+    if not token:
+        return [], "INSTAGRAM_ACCESS_TOKEN not configured"
+
+    # Instagram Basic Display API doesn't support location search.
+    return [], "Instagram location-based connection search is not available via the public API."
+
+
+def main():
+    args = sys.argv[1:]
+    if not args:
+        print(json.dumps({"error": "Usage: check-social <destination_city>"}))
+        sys.exit(1)
+
+    city = " ".join(args)
+
+    if not HAS_REQUESTS:
+        print(json.dumps({"error": "requests library not installed."}))
+        sys.exit(1)
+
+    all_connections = []
+    platform_results = {}
+    errors = []
+
+    # Twitter check
+    tw_connections, tw_err = check_twitter(city)
+    platform_results["twitter"] = {
+        "checked": not bool(tw_err and "not configured" in tw_err),
+        "connections": tw_connections,
+        "error": tw_err,
+    }
+    all_connections.extend(tw_connections)
+    if tw_err:
+        errors.append(f"Twitter: {tw_err}")
+
+    # LinkedIn check
+    li_connections, li_err = check_linkedin(city)
+    platform_results["linkedin"] = {
+        "checked": False,
+        "connections": li_connections,
+        "note": li_err,
+    }
+    if li_err:
+        errors.append(f"LinkedIn: {li_err}")
+
+    output = {
+        "city": city,
+        "total_connections_found": len(all_connections),
+        "connections": all_connections,
+        "platforms": platform_results,
+    }
+
+    if not all_connections and errors:
+        output["message"] = (
+            "No social connections found in the destination. "
+            "If you have Twitter or LinkedIn configured, check your API keys. "
+            "You can also search manually: check if you follow anyone from this city on social media."
+        )
+
+    print(json.dumps(output, indent=2))
+
+
+if __name__ == "__main__":
+    main()

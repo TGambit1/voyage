@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""
+Export the current trip as a clean itinerary file.
+
+Usage:
+    export-itinerary [md|pdf]  (default: md)
+"""
+
+import json
+import sys
+from pathlib import Path
+from datetime import date
+
+ROOT = Path(__file__).parent.parent
+CURRENT = ROOT / "resources" / "trip" / "current.json"
+OUTPUT_DIR = ROOT / "output"
+
+
+def load_trip() -> dict:
+    if not CURRENT.exists():
+        return {}
+    return json.loads(CURRENT.read_text(encoding="utf-8"))
+
+
+def format_date(d: str | None) -> str:
+    if not d:
+        return "TBD"
+    try:
+        return date.fromisoformat(d).strftime("%B %d, %Y")
+    except ValueError:
+        return d
+
+
+def render_markdown(trip: dict) -> str:
+    dest = trip.get("destination", {})
+    dates = trip.get("dates", {})
+    travelers = trip.get("travelers", {})
+    bookings = trip.get("bookings", {})
+    itinerary = trip.get("itinerary", {})
+    budget = trip.get("budget", {})
+    social = trip.get("social_connections", {})
+    prefs = trip.get("preferences", {})
+
+    city = dest.get("city") or "Unknown Destination"
+    country = dest.get("country") or ""
+    destination_str = f"{city}, {country}".strip(", ")
+
+    depart_str = format_date(dates.get("departure"))
+    return_str = format_date(dates.get("return"))
+    nights = dates.get("duration_nights", "?")
+
+    lines = [
+        f"# {destination_str} — Travel Itinerary",
+        f"",
+        f"**Travel dates:** {depart_str} → {return_str}  ",
+        f"**Duration:** {nights} nights  ",
+        f"**Party:** {travelers.get('count', 1)} adult(s)",
+        f"",
+        "---",
+        "",
+    ]
+
+    # Bookings summary
+    flights = bookings.get("flights", {})
+    accommodation = bookings.get("accommodation", {})
+    car = bookings.get("car_rental", {})
+
+    lines.append("## Booking Confirmations")
+    lines.append("")
+
+    if flights.get("confirmed") and flights.get("selected"):
+        sel = flights["selected"]
+        lines.append(f"**Flights** — {sel.get('airline', '')} {sel.get('flight_number', '')}")
+        lines.append(f"- Outbound: {sel.get('departure', 'TBD')} → {sel.get('arrival', 'TBD')}")
+        if flights.get("booking_ref"):
+            lines.append(f"- Reference: `{flights['booking_ref']}`")
+        lines.append(f"- Total: ${flights.get('total_cost', 'TBD')}")
+        lines.append("")
+    else:
+        lines.append("**Flights** — Not yet booked")
+        lines.append("")
+
+    if accommodation.get("confirmed") and accommodation.get("selected"):
+        sel = accommodation["selected"]
+        lines.append(f"**Accommodation** — {sel.get('name', 'TBD')}")
+        lines.append(f"- {sel.get('neighborhood', '')} — Checkin: {format_date(sel.get('checkin'))} | Checkout: {format_date(sel.get('checkout'))}")
+        if accommodation.get("booking_ref"):
+            lines.append(f"- Reference: `{accommodation['booking_ref']}`")
+        lines.append(f"- Total: ${accommodation.get('total_cost', 'TBD')}")
+        lines.append("")
+    else:
+        lines.append("**Accommodation** — Not yet booked")
+        lines.append("")
+
+    if car.get("status") not in ("not_applicable", "not_searched") and car.get("confirmed"):
+        sel = car.get("selected", {})
+        lines.append(f"**Car Rental** — {sel.get('provider', 'TBD')}: {sel.get('car_name', 'TBD')}")
+        if car.get("booking_ref"):
+            lines.append(f"- Reference: `{car['booking_ref']}`")
+        lines.append(f"- Total: ${car.get('total_cost', 'TBD')}")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+
+    # Day-by-day itinerary
+    days = itinerary.get("days", [])
+    if days:
+        lines.append("## Day-by-Day Itinerary")
+        lines.append("")
+        for day in days:
+            day_num = day.get("day_number", "?")
+            day_date = format_date(day.get("date"))
+            theme = day.get("theme", "")
+            lines.append(f"### Day {day_num} — {day_date}{' — ' + theme if theme else ''}")
+            lines.append("")
+            for slot in ["morning", "afternoon", "evening"]:
+                activities = day.get(slot, [])
+                if activities:
+                    lines.append(f"**{slot.capitalize()}**")
+                    if isinstance(activities, list):
+                        for act in activities:
+                            lines.append(f"- {act}")
+                    else:
+                        lines.append(f"- {activities}")
+                    lines.append("")
+            notes = day.get("notes")
+            if notes:
+                lines.append(f"*Note: {notes}*")
+                lines.append("")
+    else:
+        lines.append("## Itinerary")
+        lines.append("")
+        lines.append("*(Itinerary not yet planned — add day-by-day activities during the review phase.)*")
+        lines.append("")
+
+    lines.append("---")
+    lines.append("")
+
+    # Social connections
+    connections = social.get("connections_found", [])
+    lines.append("## People to Connect With")
+    lines.append("")
+    if connections:
+        for c in connections:
+            lines.append(f"- **{c.get('name')}** ({c.get('platform')}) — {c.get('listed_location') or c.get('relationship', '')}")
+    else:
+        lines.append("*No connections found in the destination area.*")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+
+    # Budget
+    lines.append("## Trip Budget Summary")
+    lines.append("")
+    booked_total = 0
+    rows = []
+    if flights.get("total_cost"):
+        rows.append(("Flights", f"${flights['total_cost']:,.2f}"))
+        booked_total += flights["total_cost"]
+    if accommodation.get("total_cost"):
+        rows.append(("Accommodation", f"${accommodation['total_cost']:,.2f}"))
+        booked_total += accommodation["total_cost"]
+    if car.get("total_cost"):
+        rows.append(("Car Rental", f"${car['total_cost']:,.2f}"))
+        booked_total += car["total_cost"]
+
+    if rows:
+        lines.append("| Item | Cost |")
+        lines.append("|------|------|")
+        for label, cost in rows:
+            lines.append(f"| {label} | {cost} |")
+        lines.append(f"| **Total booked** | **${booked_total:,.2f}** |")
+        if budget.get("total"):
+            remaining = budget["total"] - booked_total
+            status = "under budget" if remaining >= 0 else f"OVER BUDGET by ${abs(remaining):,.2f}"
+            lines.append(f"| Budget | ${budget['total']:,.2f} |")
+            lines.append(f"| Remaining | ${remaining:,.2f} ({status}) |")
+    else:
+        lines.append("*No bookings confirmed yet.*")
+    lines.append("")
+    lines.append("*Estimated additional spend: food, activities, local transport — typically $80–$150/day depending on destination and style.*")
+    lines.append("")
+    lines.append("---")
+    lines.append("")
+    lines.append(f"*Generated by Voyage on {date.today().isoformat()}*")
+
+    return "\n".join(lines)
+
+
+def main():
+    fmt = sys.argv[1] if len(sys.argv) > 1 else "md"
+    trip = load_trip()
+
+    if not trip:
+        print(json.dumps({"error": "No trip state found. Run the agent first."}))
+        sys.exit(1)
+
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    md_content = render_markdown(trip)
+
+    if fmt == "pdf":
+        try:
+            from weasyprint import HTML
+            pdf_path = OUTPUT_DIR / "itinerary-final.pdf"
+            import tempfile
+            with tempfile.NamedTemporaryFile(suffix=".html", mode="w", delete=False) as f:
+                f.write(f"<html><body><pre style='font-family:sans-serif'>{md_content}</pre></body></html>")
+                tmp = f.name
+            HTML(filename=tmp).write_pdf(str(pdf_path))
+            print(f"Exported PDF: {pdf_path}")
+        except ImportError:
+            md_path = OUTPUT_DIR / "itinerary-final.md"
+            md_path.write_text(md_content, encoding="utf-8")
+            print(f"weasyprint not installed — exported markdown instead: {md_path}")
+    else:
+        md_path = OUTPUT_DIR / "itinerary-final.md"
+        md_path.write_text(md_content, encoding="utf-8")
+        print(f"Exported: {md_path}")
+        print("---")
+        print(md_content)
+
+
+if __name__ == "__main__":
+    main()

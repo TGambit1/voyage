@@ -1,0 +1,336 @@
+#!/usr/bin/env python3
+"""
+Search flights via Amadeus → Skyscanner (RapidAPI) → SerpAPI (Google Flights).
+
+Usage:
+    search-flights <origin> <destination> <departure_date> [return_date] [passengers]
+
+    origin          IATA code (e.g. LAX) or city name
+    destination     IATA code or city name
+    departure_date  YYYY-MM-DD
+    return_date     YYYY-MM-DD or omit for one-way
+    passengers      integer, default 1
+"""
+
+import json
+import os
+import sys
+from datetime import datetime
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+AMADEUS_TOKEN_URL = "https://test.api.amadeus.com/v1/security/oauth2/token"
+AMADEUS_SEARCH_URL = "https://test.api.amadeus.com/v2/shopping/flight-offers"
+SKYSCANNER_URL = "https://skyscanner-api.p.rapidapi.com/v3e/flights/live/search/create"
+SERPAPI_URL = "https://serpapi.com/search"
+
+
+def get_amadeus_token(client_id: str, client_secret: str) -> str | None:
+    try:
+        resp = requests.post(
+            AMADEUS_TOKEN_URL,
+            data={"grant_type": "client_credentials", "client_id": client_id, "client_secret": client_secret},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        return resp.json().get("access_token")
+    except Exception:
+        return None
+
+
+def search_amadeus(origin, dest, depart, ret, pax):
+    client_id = os.environ.get("AMADEUS_CLIENT_ID")
+    client_secret = os.environ.get("AMADEUS_CLIENT_SECRET")
+    if not (client_id and client_secret):
+        return None, "AMADEUS_CLIENT_ID / AMADEUS_CLIENT_SECRET not configured"
+
+    token = get_amadeus_token(client_id, client_secret)
+    if not token:
+        return None, "Failed to obtain Amadeus token"
+
+    params = {
+        "originLocationCode": origin.upper(),
+        "destinationLocationCode": dest.upper(),
+        "departureDate": depart,
+        "adults": pax,
+        "max": 5,
+        "currencyCode": "USD",
+    }
+    if ret:
+        params["returnDate"] = ret
+
+    try:
+        resp = requests.get(
+            AMADEUS_SEARCH_URL,
+            headers={"Authorization": f"Bearer {token}"},
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        raw = resp.json().get("data", [])
+        return _parse_amadeus(raw, pax), None
+    except Exception as e:
+        return None, str(e)
+
+
+def _parse_amadeus(data: list, pax: int) -> list:
+    results = []
+    for offer in data[:5]:
+        try:
+            price = float(offer["price"]["grandTotal"])
+            itineraries = offer["itineraries"]
+            segments = itineraries[0]["segments"]
+            first_seg = segments[0]
+            last_seg = segments[-1]
+            stops = len(segments) - 1
+            layover = segments[1]["departure"]["iataCode"] if stops > 0 else None
+            airline = first_seg["carrierCode"]
+            flight_num = f"{airline}{first_seg['number']}"
+            depart_time = first_seg["departure"]["at"]
+            arrive_time = last_seg["arrival"]["at"]
+            duration = itineraries[0]["duration"]
+
+            result = {
+                "airline": airline,
+                "flight_number": flight_num,
+                "departure": depart_time,
+                "arrival": arrive_time,
+                "stops": stops,
+                "layover_airport": layover,
+                "duration": duration,
+                "price_per_person": round(price / pax, 2),
+                "total_price": price,
+                "baggage_included": False,
+                "cancellation_policy": "See airline policy",
+                "source": "Amadeus",
+            }
+            if len(itineraries) > 1:
+                ret_segs = itineraries[1]["segments"]
+                ret_first = ret_segs[0]
+                ret_last = ret_segs[-1]
+                result["return_flight"] = {
+                    "flight_number": f"{ret_first['carrierCode']}{ret_first['number']}",
+                    "departure": ret_first["departure"]["at"],
+                    "arrival": ret_last["arrival"]["at"],
+                    "stops": len(ret_segs) - 1,
+                }
+            results.append(result)
+        except (KeyError, IndexError, TypeError):
+            continue
+    return results
+
+
+def search_skyscanner(origin, dest, depart, ret, pax):
+    api_key = os.environ.get("RAPIDAPI_KEY")
+    if not api_key:
+        return None, "RAPIDAPI_KEY not configured"
+
+    payload = {
+        "query": {
+            "market": "US",
+            "locale": "en-US",
+            "currency": "USD",
+            "queryLegs": [{"originPlaceId": {"iata": origin.upper()},
+                           "destinationPlaceId": {"iata": dest.upper()},
+                           "date": {"year": int(depart[:4]), "month": int(depart[5:7]), "day": int(depart[8:10])}}],
+            "adults": pax,
+            "cabinClass": "CABIN_CLASS_ECONOMY",
+        }
+    }
+    if ret:
+        payload["query"]["queryLegs"].append({
+            "originPlaceId": {"iata": dest.upper()},
+            "destinationPlaceId": {"iata": origin.upper()},
+            "date": {"year": int(ret[:4]), "month": int(ret[5:7]), "day": int(ret[8:10])},
+        })
+
+    try:
+        resp = requests.post(
+            SKYSCANNER_URL,
+            json=payload,
+            headers={"x-rapidapi-host": "skyscanner-api.p.rapidapi.com", "x-rapidapi-key": api_key},
+            timeout=20,
+        )
+        resp.raise_for_status()
+        return _parse_skyscanner(resp.json(), pax), None
+    except Exception as e:
+        return None, str(e)
+
+
+def _parse_skyscanner(data: dict, pax: int) -> list:
+    results = []
+    try:
+        itineraries = data.get("content", {}).get("results", {}).get("itineraries", {})
+        for key, item in list(itineraries.items())[:5]:
+            price = item.get("pricingOptions", [{}])[0].get("price", {}).get("amount", 0)
+            legs = item.get("legIds", [])
+            results.append({
+                "itinerary_id": key,
+                "legs": legs,
+                "total_price": float(price) / 1000 if price else None,
+                "price_per_person": float(price) / 1000 / pax if price else None,
+                "source": "Skyscanner",
+            })
+    except Exception:
+        pass
+    return results
+
+
+def search_serpapi(origin, dest, depart, ret, pax):
+    api_key = os.environ.get("SERPAPI_KEY")
+    if not api_key:
+        return None, "SERPAPI_KEY not configured"
+
+    params = {
+        "engine": "google_flights",
+        "departure_id": origin.upper(),
+        "arrival_id": dest.upper(),
+        "outbound_date": depart,
+        "currency": "USD",
+        "hl": "en",
+        "adults": pax,
+        "api_key": api_key,
+    }
+    if ret:
+        params["return_date"] = ret
+        params["type"] = "1"
+
+    try:
+        resp = requests.get(SERPAPI_URL, params=params, timeout=15)
+        resp.raise_for_status()
+        return _parse_serpapi(resp.json(), pax), None
+    except Exception as e:
+        return None, str(e)
+
+
+def _parse_serpapi(data: dict, pax: int) -> list:
+    results = []
+    for flight in data.get("best_flights", [])[:5]:
+        try:
+            legs = flight.get("flights", [])
+            first_leg = legs[0]
+            last_leg = legs[-1]
+            price = flight.get("price", 0)
+            results.append({
+                "airline": first_leg.get("airline"),
+                "flight_number": first_leg.get("flight_number"),
+                "departure": first_leg.get("departure_airport", {}).get("time"),
+                "arrival": last_leg.get("arrival_airport", {}).get("time"),
+                "stops": len(legs) - 1,
+                "duration": flight.get("total_duration"),
+                "price_per_person": round(price / pax, 2) if pax else price,
+                "total_price": price,
+                "baggage_included": False,
+                "carbon_emissions": flight.get("carbon_emissions", {}).get("this_flight"),
+                "source": "Google Flights (SerpAPI)",
+            })
+        except (KeyError, IndexError, TypeError):
+            continue
+    return results
+
+
+def stub_results(origin, dest, depart, ret, pax):
+    """Return illustrative stub data when no APIs are configured."""
+    return [
+        {
+            "airline": "Delta",
+            "flight_number": "DL 408",
+            "departure": f"{depart}T08:15:00",
+            "arrival": f"{depart}T14:30:00",
+            "stops": 0,
+            "duration": "6h 15m",
+            "price_per_person": 342.00,
+            "total_price": 342.00 * pax,
+            "baggage_included": False,
+            "cancellation_policy": "Non-refundable",
+            "source": "STUB — configure API keys for live data",
+        },
+        {
+            "airline": "United",
+            "flight_number": "UA 892",
+            "departure": f"{depart}T11:00:00",
+            "arrival": f"{depart}T21:45:00",
+            "stops": 1,
+            "layover_airport": "ORD",
+            "duration": "10h 45m",
+            "price_per_person": 278.00,
+            "total_price": 278.00 * pax,
+            "baggage_included": True,
+            "cancellation_policy": "Free cancellation within 24h",
+            "source": "STUB — configure API keys for live data",
+        },
+        {
+            "airline": "American",
+            "flight_number": "AA 174",
+            "departure": f"{depart}T16:45:00",
+            "arrival": f"{depart}T23:00:00",
+            "stops": 0,
+            "duration": "6h 15m",
+            "price_per_person": 398.00,
+            "total_price": 398.00 * pax,
+            "baggage_included": True,
+            "cancellation_policy": "Free cancellation within 24h",
+            "source": "STUB — configure API keys for live data",
+        },
+    ]
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 3:
+        print(json.dumps({"error": "Usage: search-flights <origin> <dest> <departure_date> [return_date] [passengers]"}))
+        sys.exit(1)
+
+    origin = args[0]
+    dest = args[1]
+    depart = args[2]
+    ret = args[3] if len(args) > 3 and args[3] not in ("", "null", "None") else None
+    pax = int(args[4]) if len(args) > 4 else 1
+
+    if not HAS_REQUESTS:
+        print(json.dumps({"error": "requests library not installed. Run: pip install requests", "stub": stub_results(origin, dest, depart, ret, pax)}))
+        sys.exit(0)
+
+    errors = []
+
+    # Try Amadeus first
+    results, err = search_amadeus(origin, dest, depart, ret, pax)
+    if results:
+        print(json.dumps({"source": "Amadeus", "origin": origin, "destination": dest, "departure": depart, "return": ret, "passengers": pax, "results": results}))
+        return
+    errors.append(f"Amadeus: {err}")
+
+    # Try Skyscanner
+    results, err = search_skyscanner(origin, dest, depart, ret, pax)
+    if results:
+        print(json.dumps({"source": "Skyscanner", "origin": origin, "destination": dest, "departure": depart, "return": ret, "passengers": pax, "results": results}))
+        return
+    errors.append(f"Skyscanner: {err}")
+
+    # Try SerpAPI
+    results, err = search_serpapi(origin, dest, depart, ret, pax)
+    if results:
+        print(json.dumps({"source": "Google Flights (SerpAPI)", "origin": origin, "destination": dest, "departure": depart, "return": ret, "passengers": pax, "results": results}))
+        return
+    errors.append(f"SerpAPI: {err}")
+
+    # Stub fallback
+    print(json.dumps({
+        "source": "STUB",
+        "warning": "No flight APIs are configured — showing illustrative data only. Set AMADEUS_CLIENT_ID/SECRET, RAPIDAPI_KEY, or SERPAPI_KEY.",
+        "api_errors": errors,
+        "origin": origin,
+        "destination": dest,
+        "departure": depart,
+        "return": ret,
+        "passengers": pax,
+        "results": stub_results(origin, dest, depart, ret, pax),
+    }))
+
+
+if __name__ == "__main__":
+    main()

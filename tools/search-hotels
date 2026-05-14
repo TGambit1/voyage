@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""
+Search hotels/stays via Booking.com → Hotels.com → Airbnb (all via RapidAPI).
+
+Usage:
+    search-hotels <destination> <checkin> <checkout> [guests] [tier] [max_per_night]
+
+    destination      City name or destination string
+    checkin          YYYY-MM-DD
+    checkout         YYYY-MM-DD
+    guests           integer, default 1
+    tier             budget | midrange | luxury | any (default: any)
+    max_per_night    Max price per night in USD (optional)
+"""
+
+import json
+import os
+import sys
+
+try:
+    import requests
+    HAS_REQUESTS = True
+except ImportError:
+    HAS_REQUESTS = False
+
+BOOKING_SEARCH_URL = "https://booking-com15.p.rapidapi.com/api/v1/hotels/searchDestination"
+BOOKING_HOTELS_URL = "https://booking-com15.p.rapidapi.com/api/v1/hotels/searchHotels"
+HOTELS_COM_URL = "https://hotels-com-provider.p.rapidapi.com/v2/hotels/search"
+AIRBNB_URL = "https://airbnb13.p.rapidapi.com/search-location"
+
+TIER_STARS = {
+    "budget": (1, 2),
+    "midrange": (3,),
+    "luxury": (4, 5),
+    "any": (1, 2, 3, 4, 5),
+}
+
+
+def search_booking_com(dest, checkin, checkout, guests, tier, max_price):
+    api_key = os.environ.get("RAPIDAPI_KEY")
+    if not api_key:
+        return None, "RAPIDAPI_KEY not configured"
+
+    headers = {"x-rapidapi-host": "booking-com15.p.rapidapi.com", "x-rapidapi-key": api_key}
+
+    try:
+        # Step 1: resolve destination ID
+        dest_resp = requests.get(
+            BOOKING_SEARCH_URL,
+            headers=headers,
+            params={"query": dest, "languagecode": "en-us"},
+            timeout=10,
+        )
+        dest_resp.raise_for_status()
+        dest_data = dest_resp.json().get("data", [])
+        if not dest_data:
+            return None, f"Booking.com: no destination found for '{dest}'"
+        dest_id = dest_data[0].get("dest_id")
+        dest_type = dest_data[0].get("search_type", "city")
+
+        # Step 2: search hotels
+        checkin_parts = checkin.split("-")
+        checkout_parts = checkout.split("-")
+        stars = TIER_STARS.get(tier, TIER_STARS["any"])
+
+        params = {
+            "dest_id": dest_id,
+            "search_type": dest_type,
+            "arrival_date": checkin,
+            "departure_date": checkout,
+            "adults": guests,
+            "room_qty": 1,
+            "languagecode": "en-us",
+            "currency_code": "USD",
+            "sort_by": "popularity",
+        }
+        if max_price:
+            params["price_filter_currencycode"] = "USD"
+            params["price_filter_max"] = max_price
+
+        hotel_resp = requests.get(BOOKING_HOTELS_URL, headers=headers, params=params, timeout=15)
+        hotel_resp.raise_for_status()
+        hotels = hotel_resp.json().get("data", {}).get("hotels", [])
+        return _parse_booking(hotels, checkin, checkout, stars), None
+
+    except Exception as e:
+        return None, f"Booking.com error: {e}"
+
+
+def _parse_booking(hotels: list, checkin: str, checkout: str, stars: tuple) -> list:
+    from datetime import date
+    nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+    results = []
+    for h in hotels[:8]:
+        try:
+            prop = h.get("property", {})
+            rating_stars = int(prop.get("accuratePropertyClass", 0))
+            if stars and rating_stars not in stars:
+                continue
+            price_raw = prop.get("priceBreakdown", {}).get("grossPrice", {}).get("value", 0)
+            price_per_night = round(float(price_raw) / max(nights, 1), 2) if price_raw else None
+            results.append({
+                "name": prop.get("name"),
+                "neighborhood": prop.get("wishlistName") or prop.get("countryCode"),
+                "stars": rating_stars,
+                "review_score": prop.get("reviewScore"),
+                "review_count": prop.get("reviewCount"),
+                "price_per_night": price_per_night,
+                "total_price": round(float(price_raw), 2) if price_raw else None,
+                "nights": nights,
+                "checkin": checkin,
+                "checkout": checkout,
+                "cancellation_policy": "See Booking.com for cancellation terms",
+                "url": f"https://www.booking.com/hotel/{h.get('hotel_id', '')}",
+                "source": "Booking.com",
+            })
+            if len(results) >= 5:
+                break
+        except (KeyError, TypeError, ValueError):
+            continue
+    return results
+
+
+def search_airbnb(dest, checkin, checkout, guests, tier, max_price):
+    api_key = os.environ.get("RAPIDAPI_KEY")
+    if not api_key:
+        return None, "RAPIDAPI_KEY not configured"
+
+    # Map tier to Airbnb type
+    room_types = []
+    if tier in ("budget", "any"):
+        room_types.append("private_room")
+    if tier in ("midrange", "luxury", "any"):
+        room_types.append("entire_home")
+
+    params = {
+        "location": dest,
+        "checkin": checkin,
+        "checkout": checkout,
+        "adults": guests,
+        "currency": "USD",
+        "lang": "en",
+    }
+    if max_price:
+        params["priceMax"] = max_price
+
+    try:
+        resp = requests.get(
+            AIRBNB_URL,
+            headers={"x-rapidapi-host": "airbnb13.p.rapidapi.com", "x-rapidapi-key": api_key},
+            params=params,
+            timeout=15,
+        )
+        resp.raise_for_status()
+        return _parse_airbnb(resp.json(), checkin, checkout), None
+    except Exception as e:
+        return None, f"Airbnb error: {e}"
+
+
+def _parse_airbnb(data: dict, checkin: str, checkout: str) -> list:
+    from datetime import date
+    nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+    results = []
+    for listing in data.get("results", [])[:5]:
+        try:
+            price_rate = listing.get("price", {}).get("rate", {}).get("amount", 0)
+            results.append({
+                "name": listing.get("name"),
+                "type": listing.get("type"),
+                "neighborhood": listing.get("city"),
+                "rating": listing.get("rating"),
+                "review_count": listing.get("reviewsCount"),
+                "price_per_night": float(price_rate),
+                "total_price": round(float(price_rate) * nights, 2),
+                "nights": nights,
+                "checkin": checkin,
+                "checkout": checkout,
+                "cancellation_policy": listing.get("cancelPolicy", "See Airbnb for cancellation terms"),
+                "url": f"https://www.airbnb.com/rooms/{listing.get('id', '')}",
+                "source": "Airbnb",
+            })
+        except (KeyError, TypeError, ValueError):
+            continue
+    return results
+
+
+def stub_results(dest, checkin, checkout, guests, nights):
+    return [
+        {
+            "name": f"Central Hotel {dest}",
+            "neighborhood": "City Center",
+            "stars": 3,
+            "review_score": 8.4,
+            "review_count": 1240,
+            "price_per_night": 125.00,
+            "total_price": 125.00 * nights,
+            "nights": nights,
+            "checkin": checkin,
+            "checkout": checkout,
+            "highlights": ["Free breakfast", "5-min walk to main square", "Free WiFi"],
+            "cancellation_policy": "Free cancellation until 48h before checkin",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+        {
+            "name": f"Old Town Apartments {dest}",
+            "type": "Entire apartment",
+            "neighborhood": "Old Town",
+            "rating": 4.8,
+            "review_count": 312,
+            "price_per_night": 89.00,
+            "total_price": 89.00 * nights,
+            "nights": nights,
+            "checkin": checkin,
+            "checkout": checkout,
+            "highlights": ["Kitchen included", "Quiet street", "Local host with tips"],
+            "cancellation_policy": "Moderate — free cancellation 5 days before checkin",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+        {
+            "name": f"Grand Palace Hotel {dest}",
+            "neighborhood": "Upscale District",
+            "stars": 5,
+            "review_score": 9.1,
+            "review_count": 880,
+            "price_per_night": 285.00,
+            "total_price": 285.00 * nights,
+            "nights": nights,
+            "checkin": checkin,
+            "checkout": checkout,
+            "highlights": ["Spa included", "Rooftop bar", "Airport transfer available"],
+            "cancellation_policy": "Non-refundable (book with caution)",
+            "source": "STUB — configure RAPIDAPI_KEY for live data",
+        },
+    ]
+
+
+def main():
+    args = sys.argv[1:]
+    if len(args) < 3:
+        print(json.dumps({"error": "Usage: search-hotels <destination> <checkin> <checkout> [guests] [tier] [max_per_night]"}))
+        sys.exit(1)
+
+    dest = args[0]
+    checkin = args[1]
+    checkout = args[2]
+    guests = int(args[3]) if len(args) > 3 else 1
+    tier = args[4] if len(args) > 4 else "any"
+    max_price = int(args[5]) if len(args) > 5 else None
+
+    from datetime import date
+    nights = (date.fromisoformat(checkout) - date.fromisoformat(checkin)).days
+
+    if not HAS_REQUESTS:
+        print(json.dumps({"error": "requests library not installed.", "stub": stub_results(dest, checkin, checkout, guests, nights)}))
+        sys.exit(0)
+
+    errors = []
+
+    results, err = search_booking_com(dest, checkin, checkout, guests, tier, max_price)
+    if results:
+        print(json.dumps({"source": "Booking.com", "destination": dest, "checkin": checkin, "checkout": checkout, "nights": nights, "guests": guests, "results": results}))
+        return
+    errors.append(err)
+
+    results, err = search_airbnb(dest, checkin, checkout, guests, tier, max_price)
+    if results:
+        print(json.dumps({"source": "Airbnb", "destination": dest, "checkin": checkin, "checkout": checkout, "nights": nights, "guests": guests, "results": results}))
+        return
+    errors.append(err)
+
+    print(json.dumps({
+        "source": "STUB",
+        "warning": "No hotel APIs returned results — showing illustrative data. Set RAPIDAPI_KEY to enable live search.",
+        "api_errors": errors,
+        "destination": dest,
+        "checkin": checkin,
+        "checkout": checkout,
+        "nights": nights,
+        "guests": guests,
+        "results": stub_results(dest, checkin, checkout, guests, nights),
+    }))
+
+
+if __name__ == "__main__":
+    main()

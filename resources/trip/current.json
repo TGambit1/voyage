@@ -1,0 +1,113 @@
+{
+  "status": "intake",
+  "revision": 0,
+  "created": null,
+  "last_updated": null,
+  "travelers": {
+    "count": 1,
+    "adults": 1,
+    "children": 0,
+    "infants": 0,
+    "names": []
+  },
+  "destination": {
+    "city": null,
+    "country": null,
+    "region": null,
+    "coordinates": null,
+    "timezone": null
+  },
+  "origin": {
+    "city": null,
+    "airport_code": null
+  },
+  "dates": {
+    "departure": null,
+    "return": null,
+    "flexibility_days": 0,
+    "duration_nights": null
+  },
+  "budget": {
+    "enabled": false,
+    "total": null,
+    "currency": "USD",
+    "per_day": null,
+    "breakdown": {
+      "flights": null,
+      "accommodation": null,
+      "car_rental": null,
+      "activities": null,
+      "food": null,
+      "misc": null
+    },
+    "spent": 0,
+    "remaining": null
+  },
+  "preferences": {
+    "pace": "moderate",
+    "style": "balanced",
+    "hotel_tier": "any",
+    "car_needed": null,
+    "preferred_airlines": [],
+    "preferred_hotel_brands": [],
+    "dietary_restrictions": [],
+    "accessibility_needs": [],
+    "interests": [],
+    "special_occasion": null,
+    "hard_noes": []
+  },
+  "social_connections": {
+    "checked": false,
+    "platforms_checked": [],
+    "connections_found": []
+  },
+  "research": {
+    "itinerary_suggestions": [],
+    "highlights": [],
+    "local_tips": [],
+    "neighborhoods": [],
+    "best_time_note": null,
+    "weather_notes": null,
+    "visa_notes": null,
+    "getting_around": null
+  },
+  "bookings": {
+    "flights": {
+      "status": "not_searched",
+      "search_params": {},
+      "options": [],
+      "selected": null,
+      "confirmed": false,
+      "booking_ref": null,
+      "total_cost": null,
+      "cancellation_policy": null
+    },
+    "accommodation": {
+      "status": "not_searched",
+      "search_params": {},
+      "options": [],
+      "selected": null,
+      "confirmed": false,
+      "booking_ref": null,
+      "total_cost": null,
+      "cancellation_policy": null
+    },
+    "car_rental": {
+      "status": "not_applicable",
+      "search_params": {},
+      "options": [],
+      "selected": null,
+      "confirmed": false,
+      "booking_ref": null,
+      "total_cost": null,
+      "cancellation_policy": null
+    }
+  },
+  "itinerary": {
+    "days": [],
+    "total_cost_estimate": null,
+    "notes": []
+  },
+  "conflicts": [],
+  "history": []
+}
